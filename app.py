@@ -30,6 +30,24 @@ if "force_error" not in st.session_state:
     st.session_state.force_error = False
 
 
+def _extract_sources(raw_sources: list) -> list:
+    sources = []
+    for item in raw_sources or []:
+        if not isinstance(item, dict):
+            continue
+        doc = item.get("document_name") or item.get("title") or "Dataset Chunk"
+        score = item.get("score")
+        excerpt = (item.get("content") or "").strip().replace("\n", " ")
+        sources.append(
+            {
+                "doc": doc,
+                "score": round(score, 3) if isinstance(score, (int, float)) else None,
+                "excerpt": excerpt[:140] + ("..." if len(excerpt) > 140 else ""),
+            }
+        )
+    return sources
+
+
 def ask_dify(query: str) -> dict:
     if st.session_state.force_error:
         st.session_state.force_error = False
@@ -78,50 +96,75 @@ def ask_dify(query: str) -> dict:
         raise RuntimeError(f"HTTP {res.status_code} from Dify: {res.text[:200]}")
 
     answer_parts = []
+    fallback_answer = ""
     raw_sources = []
+    seen_events = []
 
     for raw_line in res.iter_lines(decode_unicode=True):
-        if not raw_line or not raw_line.startswith("data: "):
+        if not raw_line:
             continue
-        payload_str = raw_line[6:].strip()
-        if payload_str == "[DONE]":
+        line = raw_line.strip()
+        if line.startswith("data:"):
+            payload_str = line[5:].strip()
+        elif line.startswith("{"):
+            payload_str = line
+        else:
+            continue
+
+        if not payload_str or payload_str == "[DONE]":
             break
+
         try:
             event = json.loads(payload_str)
         except json.JSONDecodeError:
             continue
 
+        if not isinstance(event, dict):
+            continue
+
         if event.get("conversation_id"):
             st.session_state.conversation_id = event["conversation_id"]
 
-        event_name = event.get("event", "")
-        if event_name in ("message", "agent_message") and event.get("answer"):
+        event_name = str(event.get("event", ""))
+        if event_name and event_name not in seen_events:
+            seen_events.append(event_name)
+
+        if event_name in ("error", "workflow_failed"):
+            err_msg = (
+                event.get("message")
+                or event.get("data", {}).get("error")
+                or f"Dify event '{event_name}' failed."
+            )
+            raise RuntimeError(err_msg)
+
+        if isinstance(event.get("answer"), str) and event["answer"]:
             answer_parts.append(event["answer"])
-        elif event_name == "message_end":
-            resources = event.get("metadata", {}).get("retriever_resources", [])
-            if resources:
-                raw_sources = resources
-        elif event_name == "error":
-            raise RuntimeError(event.get("message") or "Dify returned a streaming error.")
+
+        data_obj = event.get("data") if isinstance(event.get("data"), dict) else {}
+        outputs_obj = data_obj.get("outputs") if isinstance(data_obj.get("outputs"), dict) else {}
+        for candidate in (
+            outputs_obj.get("answer"),
+            outputs_obj.get("text"),
+            outputs_obj.get("result"),
+            data_obj.get("text"),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                fallback_answer = candidate.strip()
+
+        meta = event.get("metadata") or data_obj.get("metadata") or {}
+        if isinstance(meta, dict) and meta.get("retriever_resources"):
+            raw_sources = meta["retriever_resources"]
 
     elapsed = round(time.monotonic() - start_ts, 2)
-    answer = "".join(answer_parts).strip()
+    answer = "".join(answer_parts).strip() or fallback_answer
     if not answer:
-        raise RuntimeError("Dify returned an empty response.")
-
-    sources = []
-    for item in raw_sources:
-        doc = item.get("document_name") or "Dataset Chunk"
-        score = item.get("score")
-        excerpt = (item.get("content") or "").strip().replace("\n", " ")
-        sources.append(
-            {
-                "doc": doc,
-                "score": round(score, 3) if isinstance(score, (int, float)) else None,
-                "excerpt": excerpt[:140] + ("..." if len(excerpt) > 140 else ""),
-            }
+        events_summary = ", ".join(seen_events) if seen_events else "none"
+        raise RuntimeError(
+            f"Dify returned no text answer (events received: {events_summary}). "
+            "Check your Dify app's LLM/output node in Dify Studio."
         )
 
+    sources = _extract_sources(raw_sources)
     refusal_phrases = [
         "couldn't find sufficient information",
         "covered in my dataset",
