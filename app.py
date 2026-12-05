@@ -1,4 +1,6 @@
+import json
 import os
+import time
 import requests
 import streamlit as st
 
@@ -42,8 +44,9 @@ def ask_dify(query: str) -> dict:
     ).strip()
 
     if not api_key:
-        raise RuntimeError("Missing DIFY_API_KEY in .streamlit/secrets.toml.")
+        raise RuntimeError("Missing DIFY_API_KEY in Streamlit Secrets.")
 
+    start_ts = time.monotonic()
     try:
         res = requests.post(
             api_url,
@@ -54,32 +57,58 @@ def ask_dify(query: str) -> dict:
             json={
                 "inputs": {},
                 "query": query,
-                "response_mode": "blocking",
+                "response_mode": "streaming",
                 "conversation_id": st.session_state.conversation_id,
-                "user": "mac-mini-demo",
+                "user": "streamlit-cloud-user",
             },
-            timeout=30,
+            stream=True,
+            timeout=60,
         )
     except requests.exceptions.Timeout:
-        raise RuntimeError("Request timed out after 30 seconds.")
-    except requests.exceptions.ConnectionError:
-        raise RuntimeError("Could not connect to Dify API. Check network connection.")
+        elapsed = round(time.monotonic() - start_ts, 1)
+        raise RuntimeError(f"Request timed out after {elapsed}s waiting for {api_url}.")
+    except requests.exceptions.ConnectionError as exc:
+        raise RuntimeError(f"Connection error reaching {api_url}: {exc}")
 
     if res.status_code == 401:
-        raise RuntimeError("HTTP 401 Unauthorized: Verify your Dify app API key in secrets.toml.")
+        raise RuntimeError("HTTP 401 Unauthorized: Verify DIFY_API_KEY in Streamlit Secrets.")
     if res.status_code == 429:
-        raise RuntimeError("HTTP 429 Rate/Quota Limit: Retry later or switch model credits.")
+        raise RuntimeError("HTTP 429 Rate/Quota Limit: Retry later or check model credits.")
     if not res.ok:
         raise RuntimeError(f"HTTP {res.status_code} from Dify: {res.text[:200]}")
 
-    data = res.json()
-    st.session_state.conversation_id = data.get("conversation_id", st.session_state.conversation_id)
+    answer_parts = []
+    raw_sources = []
 
-    answer = (data.get("answer") or "").strip()
+    for raw_line in res.iter_lines(decode_unicode=True):
+        if not raw_line or not raw_line.startswith("data: "):
+            continue
+        payload_str = raw_line[6:].strip()
+        if payload_str == "[DONE]":
+            break
+        try:
+            event = json.loads(payload_str)
+        except json.JSONDecodeError:
+            continue
+
+        if event.get("conversation_id"):
+            st.session_state.conversation_id = event["conversation_id"]
+
+        event_name = event.get("event", "")
+        if event_name in ("message", "agent_message") and event.get("answer"):
+            answer_parts.append(event["answer"])
+        elif event_name == "message_end":
+            resources = event.get("metadata", {}).get("retriever_resources", [])
+            if resources:
+                raw_sources = resources
+        elif event_name == "error":
+            raise RuntimeError(event.get("message") or "Dify returned a streaming error.")
+
+    elapsed = round(time.monotonic() - start_ts, 2)
+    answer = "".join(answer_parts).strip()
     if not answer:
         raise RuntimeError("Dify returned an empty response.")
 
-    raw_sources = data.get("metadata", {}).get("retriever_resources", [])
     sources = []
     for item in raw_sources:
         doc = item.get("document_name") or "Dataset Chunk"
@@ -101,7 +130,7 @@ def ask_dify(query: str) -> dict:
     ]
     is_refusal = any(p in answer.lower() for p in refusal_phrases)
 
-    return {"answer": answer, "sources": sources, "is_refusal": is_refusal}
+    return {"answer": answer, "sources": sources, "is_refusal": is_refusal, "elapsed": elapsed}
 
 
 with st.sidebar:
@@ -124,7 +153,7 @@ with st.sidebar:
     st.markdown("[Direct Dify App Link](https://udify.app/chat/KbwpJkyAANvpUaAj)")
 
 st.title("Beauty & Personal Care RAG Assistant")
-st.caption("Mac mini Local Streamlit UI • Grounded Answers, Citations, Refusals & Error/Empty States")
+st.caption("Streamlit Cloud UI • Grounded Answers, Citations, Refusals & Error/Empty States")
 
 if not st.session_state.messages:
     st.info(
@@ -152,6 +181,8 @@ for msg in st.session_state.messages:
         else:
             st.markdown(msg["content"])
             if msg["role"] == "assistant":
+                if msg.get("elapsed") is not None:
+                    st.caption(f"Response time: {msg['elapsed']}s")
                 if msg.get("is_refusal"):
                     st.warning("Unsupported query: declined without guessing.")
                 if msg.get("sources"):
@@ -175,6 +206,7 @@ if query:
             try:
                 out = ask_dify(query)
                 st.markdown(out["answer"])
+                st.caption(f"Response time: {out['elapsed']}s")
                 if out["is_refusal"]:
                     st.warning("Unsupported query: declined without guessing.")
                 if out["sources"]:
@@ -190,6 +222,7 @@ if query:
                         "content": out["answer"],
                         "sources": out["sources"],
                         "is_refusal": out["is_refusal"],
+                        "elapsed": out["elapsed"],
                     }
                 )
             except Exception as exc:
