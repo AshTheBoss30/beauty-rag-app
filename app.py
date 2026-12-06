@@ -12,6 +12,22 @@ st.set_page_config(
 
 DIFY_APP_URL = "https://udify.app/chat/KbwpJkyAANvpUaAj"
 
+st.markdown(
+    """
+    <style>
+    [data-testid="stSidebar"] [data-testid="stLinkButton"] a,
+    [data-testid="stSidebar"] [data-testid="stLinkButton"] a p {
+        font-size: 1.75rem !important;
+        font-weight: 700 !important;
+        line-height: 1.2 !important;
+        padding-top: 0.45rem !important;
+        padding-bottom: 0.45rem !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 SUPPORTED_QUERIES = [
     "What does niacinamide do?",
     "Compare HydraCalm Gel Moisturizer and BarrierRich Ceramide Cream.",
