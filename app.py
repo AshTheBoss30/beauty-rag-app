@@ -10,6 +10,8 @@ st.set_page_config(
     layout="wide",
 )
 
+DIFY_APP_URL = "https://udify.app/chat/KbwpJkyAANvpUaAj"
+
 SUPPORTED_QUERIES = [
     "What does niacinamide do?",
     "Compare HydraCalm Gel Moisturizer and BarrierRich Ceramide Cream.",
@@ -46,6 +48,19 @@ def _extract_sources(raw_sources: list) -> list:
             }
         )
     return sources
+
+
+def _extract_text_from_outputs(outputs: dict) -> str:
+    if not isinstance(outputs, dict):
+        return ""
+    for key in ("answer", "text", "output", "response", "result"):
+        val = outputs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for val in outputs.values():
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
 def ask_dify(query: str) -> dict:
@@ -132,7 +147,7 @@ def ask_dify(query: str) -> dict:
         if event_name in ("error", "workflow_failed"):
             err_msg = (
                 event.get("message")
-                or event.get("data", {}).get("error")
+                or (event.get("data") or {}).get("error")
                 or f"Dify event '{event_name}' failed."
             )
             raise RuntimeError(err_msg)
@@ -142,14 +157,12 @@ def ask_dify(query: str) -> dict:
 
         data_obj = event.get("data") if isinstance(event.get("data"), dict) else {}
         outputs_obj = data_obj.get("outputs") if isinstance(data_obj.get("outputs"), dict) else {}
-        for candidate in (
-            outputs_obj.get("answer"),
-            outputs_obj.get("text"),
-            outputs_obj.get("result"),
-            data_obj.get("text"),
-        ):
-            if isinstance(candidate, str) and candidate.strip():
-                fallback_answer = candidate.strip()
+
+        extracted = _extract_text_from_outputs(outputs_obj)
+        if extracted:
+            fallback_answer = extracted
+        elif isinstance(data_obj.get("text"), str) and data_obj["text"].strip():
+            fallback_answer = data_obj["text"].strip()
 
         meta = event.get("metadata") or data_obj.get("metadata") or {}
         if isinstance(meta, dict) and meta.get("retriever_resources"):
@@ -193,7 +206,7 @@ with st.sidebar:
         st.session_state.queued_query = "Trigger error state check"
         st.rerun()
     st.divider()
-    st.markdown("[Direct Dify App Link](https://udify.app/chat/KbwpJkyAANvpUaAj)")
+    st.link_button("Dify", DIFY_APP_URL, type="primary", use_container_width=True)
 
 st.title("Beauty & Personal Care RAG Assistant")
 st.caption("Streamlit Cloud UI • Grounded Answers, Citations, Refusals & Error/Empty States")
